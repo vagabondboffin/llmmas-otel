@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import copy
 import functools
 import hashlib
 import inspect
 import os
 import re
 import uuid
+from types import SimpleNamespace
+from dataclasses import dataclass
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -38,13 +39,9 @@ _CURRENT_AGENT_NAME: ContextVar[Optional[str]] = ContextVar(
 
 _STEP_COUNTERS: defaultdict[tuple[str, str], int] = defaultdict(int)
 
-# Segment counters are used to create meaningful HyperAgent MAS segments:
-# Setup, Planning turn N, Navigation subtask N, Editing subtask N,
-# Execution subtask N, Output.
 _SEGMENT_COUNTERS: defaultdict[tuple[str, str], int] = defaultdict(int)
 _SEGMENT_ORDER_COUNTERS: defaultdict[str, int] = defaultdict(int)
 
-# One pending Planner delegation per active HyperAgent task/session.
 _PENDING_DELEGATIONS: dict[str, dict[str, Any]] = {}
 
 OUTER_CHILD_AGENTS = {"Navigator", "Editor", "Executor"}
@@ -52,6 +49,7 @@ OUTER_CHILD_AGENTS = {"Navigator", "Editor", "Executor"}
 OUTER_MANAGER_NAMES = {
     "hyperagent",
     "GroupChatManager",
+    "group_chat_manager",
 }
 
 INNER_MANAGER_TO_PARENT = {
@@ -88,20 +86,17 @@ def instrument_hyperagent(
     """
     Runtime instrumentation adapter for HyperAgent.
 
-    This adapter maps HyperAgent/AutoGen boundaries to MAS-agnostic
-    llmmas-otel concepts:
+    Critical runtime-fault invariant:
 
-    - external task wrapper in main.py -> root session
-    - HyperAgent.__init__(...) -> Setup segment
-    - HyperAgent.query_codebase(...) -> no visible parent workflow; semantic
-      planning/delegation segments are created directly under the task session
-    - Planner reply -> Planning turn segment + agent_step
-    - Planner selecting Navigator/Editor/Executor -> pending delegation
-    - child SocietyOfMindAgent call -> Navigation/Editing/Execution segment
-    - child inner manager call -> inner_chat workflow inside the active segment
-    - inner assistant/interpreter replies -> agent_step
-    - Jupyter/Docker execution and HyperAgent tools -> tool_call operation
-    - patch output -> Output segment + artifact, recorded from main.py
+    - A2A faults are enforced at AutoGen ConversableAgent.send(...), before
+      AutoGen prints, stores, and delivers the message.
+    - A2A receive is kept as a safety layer inside generate_reply(...), where
+      the receiver's incoming messages can still be rewritten before the agent
+      uses them.
+    - LLM faults are enforced at AutoGen OpenAIWrapper.create(...), before the
+      provider API call.
+    - Tool faults are enforced both at direct HyperAgent tool _run(...) calls
+      and at HyperAgent's Jupyter/Docker code-execution boundary.
     """
     if enable_messages:
         path = (
@@ -149,9 +144,6 @@ def _patch_hyperagent_init() -> None:
 
     @functools.wraps(original)
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-        # Setup is part of the same task trace, but it is not performed by
-        # Planner/Navigator/Editor/Executor. We still keep the standard
-        # hierarchy by representing it as a System agent step.
         if message_store.current_session_id():
             token = _CURRENT_AGENT_NAME.set("System")
             try:
@@ -218,7 +210,7 @@ def _patch_hyperagent_query_codebase() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Layer 2: AutoGen replies, Planner turns, delegations, inner chats
+# Layer 2: AutoGen A2A send/receive, agent steps, delegations, inner chats
 # ---------------------------------------------------------------------------
 
 def _patch_autogen_agent_replies() -> None:
@@ -227,6 +219,17 @@ def _patch_autogen_agent_replies() -> None:
     except Exception:
         return
 
+    # This is the real A2A runtime boundary.
+    _patch_class_method_once(
+        ConversableAgent,
+        "send",
+        _make_send_wrapper,
+        patch_key="autogen.ConversableAgent.send.runtime_a2a",
+        only_if_defined_on_class=False,
+    )
+
+    # Keep generate_reply for workflow/agent_step hierarchy and receive-side
+    # safety rewriting. It no longer creates A2A send spans.
     _patch_class_method_once(
         ConversableAgent,
         "generate_reply",
@@ -249,13 +252,165 @@ def _patch_autogen_agent_replies() -> None:
         pass
 
 
+def _make_send_wrapper(original: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(original)
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        message, recipient, rest_args, runtime_kwargs = _extract_send_call(args, kwargs)
+
+        if recipient is None:
+            return original(self, *args, **kwargs)
+
+        source_agent = _agent_name(self)
+        actual_target_agent = _agent_name(recipient)
+
+        if _is_manager_name(source_agent):
+            return original(self, *args, **kwargs)
+
+        message_body = _content_from_message(message)
+        semantic_target = _infer_semantic_send_target(
+            source_agent=source_agent,
+            actual_target_agent=actual_target_agent,
+            message_body=message_body,
+        )
+
+        if not semantic_target or semantic_target == source_agent:
+            return original(self, *args, **kwargs)
+
+        effective_body = message_body
+        decision = None
+
+        with default_span_factory.a2a_send(
+            source_agent_id=source_agent,
+            target_agent_id=semantic_target,
+            edge_id=f"{source_agent}->{semantic_target}",
+            message_id=_make_message_id(source_agent, semantic_target, message_body),
+            channel="autogen",
+            message_body=message_body,
+            route_via=_route_via_for_send(actual_target_agent),
+            message_kind=_infer_message_kind(message_body),
+            propagate_context=False,
+        ) as ctx:
+            decision = ctx.decision
+            effective_body = ctx.effective_body
+
+        # Runtime DROP: do not print/store/deliver.
+        if _decision_is_kind(decision, "DROP"):
+            return None
+
+        # Runtime MUTATE: replace message before AutoGen prints/stores/delivers.
+        if effective_body is not None and effective_body != message_body:
+            message = _replace_message_content(message, effective_body)
+
+        # Safety handoff for SocietyOfMindAgent child generate_reply(...).
+        if source_agent == "Planner" and semantic_target in OUTER_CHILD_AGENTS:
+            _set_pending_delegation(
+                from_agent="Planner",
+                to_agent=semantic_target,
+                goal=effective_body or "",
+            )
+
+        return _call_original_send(
+            original,
+            self,
+            message,
+            recipient,
+            rest_args,
+            runtime_kwargs,
+        )
+
+    return wrapped
+
+
+def _extract_send_call(
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> tuple[Any, Any, tuple[Any, ...], dict[str, Any]]:
+    runtime_kwargs = dict(kwargs)
+
+    if len(args) >= 2:
+        return args[0], args[1], args[2:], runtime_kwargs
+
+    if len(args) == 1:
+        message = args[0]
+        recipient = runtime_kwargs.pop("recipient", None)
+        return message, recipient, (), runtime_kwargs
+
+    message = runtime_kwargs.pop("message", None)
+    recipient = runtime_kwargs.pop("recipient", None)
+    return message, recipient, (), runtime_kwargs
+
+
+def _call_original_send(
+    original: Callable[..., Any],
+    sender: Any,
+    message: Any,
+    recipient: Any,
+    rest_args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> Any:
+    return original(sender, message, recipient, *rest_args, **dict(kwargs))
+
+
+def _route_via_for_send(actual_target_agent: str) -> str:
+    if _is_manager_name(actual_target_agent):
+        return "AutoGen GroupChatManager"
+    return "AutoGen direct send"
+
+
+def _content_from_message(message: Any) -> Optional[str]:
+    if message is None:
+        return None
+    if isinstance(message, str):
+        return message
+    if isinstance(message, Mapping):
+        content = message.get("content")
+        return _safe_str(content) if content is not None else None
+    return _safe_str(message)
+
+
+def _replace_message_content(message: Any, new_content: str) -> Any:
+    if isinstance(message, Mapping):
+        copied = dict(message)
+        copied["content"] = new_content
+        return copied
+    if isinstance(message, str) or message is None:
+        return new_content
+    return new_content
+
+
+def _infer_semantic_send_target(
+    *,
+    source_agent: str,
+    actual_target_agent: str,
+    message_body: Optional[str],
+) -> Optional[str]:
+    if _is_outer_manager(actual_target_agent):
+        if source_agent == "Admin":
+            return "Planner"
+        if source_agent == "Planner":
+            return _infer_planner_delegate(message_body or "") or "Admin"
+        if source_agent in OUTER_CHILD_AGENTS:
+            return "Planner"
+        return actual_target_agent
+
+    if actual_target_agent in INNER_MANAGER_TO_PARENT:
+        parent = INNER_MANAGER_TO_PARENT[actual_target_agent]
+        assistant = f"Inner-{parent}-Assistant"
+        interpreter = f"{parent} Interpreter"
+        if source_agent == assistant:
+            return interpreter
+        if source_agent == interpreter:
+            return assistant
+        return actual_target_agent
+
+    return actual_target_agent
+
+
 def _make_generate_reply_wrapper(original: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(original)
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
         agent_name = _agent_name(self)
 
-        # AutoGen managers are routing/orchestration mechanisms, not MAS agents.
-        # They should not dominate the visible trace hierarchy.
         if _is_outer_manager(agent_name):
             return original(self, *args, **kwargs)
 
@@ -277,14 +432,6 @@ def _make_generate_reply_wrapper(original: Callable[..., Any]) -> Callable[..., 
         source_agent = _infer_source_agent_for_reply(agent_name, args, kwargs)
         message_body = _infer_last_message_content(args, kwargs)
 
-        # Strict llmmas-otel hierarchy:
-        #   session -> segment/phase -> agent_step -> operation
-        #
-        # Operation spans such as a2a_receive and delegation are short
-        # operation spans. They are recorded inside the agent_step and closed
-        # before original(...). This keeps later llm_call, a2a_send, and
-        # tool_call spans as siblings under the same agent step, which is
-        # necessary for fault injection and localization.
         segment_contexts: list[Any] = []
         receive_context: Optional[Any] = None
         delegation_context: Optional[Any] = None
@@ -297,7 +444,14 @@ def _make_generate_reply_wrapper(original: Callable[..., Any]) -> Callable[..., 
         pending = _peek_pending_delegation(agent_name)
         if agent_name in OUTER_CHILD_AGENTS and pending is not None:
             source_agent = pending["from_agent"]
-            message_body = pending.get("goal") or message_body
+            pending_goal = pending.get("goal")
+            if pending_goal is not None:
+                message_body = pending_goal
+                args, kwargs = _replace_last_message_content_in_call(
+                    args,
+                    kwargs,
+                    pending_goal,
+                )
 
         inner_parent = INNER_AGENT_PARENT.get(agent_name)
         step_index = _next_step_index(agent_name)
@@ -336,20 +490,21 @@ def _make_generate_reply_wrapper(original: Callable[..., Any]) -> Callable[..., 
             with _enter_all([*segment_contexts, agent_step_context]):
                 if receive_context is not None:
                     with receive_context:
-                        pass
+                        receive_decision = default_span_factory.current_a2a_receive_decision()
+                        receive_action = _apply_a2a_receive_decision_to_runtime_args(
+                            decision=receive_decision,
+                            args=args,
+                            kwargs=kwargs,
+                        )
+                        if receive_action.drop:
+                            return None
+                        args, kwargs = receive_action.args, receive_action.kwargs
 
                 if delegation_context is not None:
                     with delegation_context:
                         pass
 
-                result = original(self, *args, **kwargs)
-
-                if agent_name == "Planner":
-                    _handle_planner_reply(result)
-                else:
-                    _record_non_planner_reply(agent_name, result)
-
-                return result
+                return original(self, *args, **kwargs)
 
         except Exception as exc:
             try:
@@ -368,75 +523,88 @@ def _make_generate_reply_wrapper(original: Callable[..., Any]) -> Callable[..., 
     return wrapped
 
 
-def _handle_planner_reply(result: Any) -> None:
-    content = _content_from_reply(result)
-    if not content:
-        return
+@dataclass(frozen=True)
+class _RuntimeA2AReceiveAction:
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+    drop: bool = False
 
-    delegated_to = _infer_planner_delegate(content)
 
-    if delegated_to:
-        with default_span_factory.a2a_send(
-            source_agent_id="Planner",
-            target_agent_id=delegated_to,
-            edge_id=f"Planner->{delegated_to}",
-            message_id=_make_message_id("Planner", delegated_to, content),
-            channel="autogen",
-            message_body=content,
-            route_via="AutoGen GroupChatManager",
-            message_kind="instruction",
-            propagate_context=False,
-        ):
-            pass
+def _apply_a2a_receive_decision_to_runtime_args(
+    *,
+    decision: Any,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> _RuntimeA2AReceiveAction:
+    copied_kwargs = dict(kwargs)
 
-        _set_pending_delegation(
-            from_agent="Planner",
-            to_agent=delegated_to,
-            goal=content,
+    if decision is None:
+        return _RuntimeA2AReceiveAction(args=args, kwargs=copied_kwargs)
+
+    if _decision_is_kind(decision, "DROP"):
+        return _RuntimeA2AReceiveAction(args=args, kwargs=copied_kwargs, drop=True)
+
+    if _decision_is_kind(decision, "MUTATE") and getattr(decision, "mutated_payload", None) is not None:
+        new_args, new_kwargs = _replace_last_message_content_in_call(
+            args,
+            copied_kwargs,
+            decision.mutated_payload,
         )
+        return _RuntimeA2AReceiveAction(args=new_args, kwargs=new_kwargs)
+
+    return _RuntimeA2AReceiveAction(args=args, kwargs=copied_kwargs)
+
+
+def _replace_last_message_content_in_call(
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    new_content: str,
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    copied_kwargs = dict(kwargs)
+
+    if isinstance(copied_kwargs.get("messages"), list):
+        copied_kwargs["messages"] = _replace_last_message_content(
+            copied_kwargs["messages"],
+            new_content,
+        )
+        return args, copied_kwargs
+
+    if args and isinstance(args[0], list):
+        new_args = (_replace_last_message_content(args[0], new_content),) + args[1:]
+        return new_args, copied_kwargs
+
+    return args, copied_kwargs
+
+
+def _replace_last_message_content(messages: Any, new_content: str) -> Any:
+    if not isinstance(messages, list) or not messages:
+        return messages
+
+    copied = list(messages)
+    last = copied[-1]
+
+    if isinstance(last, Mapping):
+        new_last = dict(last)
+        new_last["content"] = new_content
+        copied[-1] = new_last
     else:
-        with default_span_factory.a2a_send(
-            source_agent_id="Planner",
-            target_agent_id="Admin",
-            edge_id="Planner->Admin",
-            message_id=_make_message_id("Planner", "Admin", content),
-            channel="autogen",
-            message_body=content,
-            route_via="AutoGen GroupChatManager",
-            message_kind=_infer_message_kind(content),
-            propagate_context=False,
-        ):
-            pass
+        copied[-1] = new_content
+
+    return copied
 
 
-def _record_non_planner_reply(agent_name: str, result: Any) -> None:
-    content = _content_from_reply(result)
-    if not content:
-        return
+def _decision_is_kind(decision: Any, kind_name: str) -> bool:
+    if decision is None:
+        return False
 
-    if agent_name in OUTER_CHILD_AGENTS:
-        target = "Planner"
-    elif agent_name in INNER_AGENT_PARENT:
-        parent = INNER_AGENT_PARENT[agent_name]
-        if "Interpreter" in agent_name:
-            target = f"Inner-{parent}-Assistant"
-        else:
-            target = f"{parent} Interpreter"
-    else:
-        return
+    kind = getattr(decision, "kind", None)
 
-    with default_span_factory.a2a_send(
-        source_agent_id=agent_name,
-        target_agent_id=target,
-        edge_id=f"{agent_name}->{target}",
-        message_id=_make_message_id(agent_name, target, content),
-        channel="autogen",
-        message_body=content,
-        route_via="AutoGen GroupChatManager",
-        message_kind=_infer_message_kind(content),
-        propagate_context=False,
-    ):
-        pass
+    return (
+        getattr(kind, "name", None) == kind_name
+        or getattr(kind, "value", None) == kind_name.lower()
+        or getattr(kind, "value", None) == kind_name
+        or str(kind).endswith(f".{kind_name}")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -488,17 +656,10 @@ def _consume_delegation_context(agent_name: str) -> Optional[Any]:
 
 
 # ---------------------------------------------------------------------------
-# Layer 3: execution environments
+# Layer 3: execution environments and tools
 # ---------------------------------------------------------------------------
 
 def _patch_code_executors() -> None:
-    """
-    Patch only HyperAgent executor subclasses.
-
-    We intentionally do not patch AutoGen base executor classes here because
-    HyperAgent EICE/DCLCE may call into those base classes. Patching both levels
-    creates duplicate nested jupyter_exec/docker_exec spans for one execution.
-    """
     try:
         from hyperagent import build
 
@@ -528,9 +689,6 @@ def _make_execute_code_blocks_wrapper(original: Callable[..., Any]) -> Callable[
             tool_invocations=tool_invocations,
         )
 
-        # HyperAgent interpreter agents use Jupyter/Docker execution as their
-        # operation boundary. Expose that boundary as a tool_call under the
-        # current agent step, not as a direct environment_action child.
         if _CURRENT_AGENT_NAME.get() is not None:
             return _execute_code_as_tool_operation(
                 original=original,
@@ -544,7 +702,6 @@ def _make_execute_code_blocks_wrapper(original: Callable[..., Any]) -> Callable[
                 tool_invocations=tool_invocations,
             )
 
-        # Fallback for rare execution outside an agent context.
         with default_span_factory.environment_action(
             name=action_name,
             kind=executor_kind,
@@ -619,17 +776,17 @@ def _make_tool_run_wrapper(original: Callable[..., Any]) -> Callable[..., Any]:
                 ctx.span.set_attribute("llmmas.agent.id", current_agent)
 
             try:
-                result = original(self, *args, **kwargs)
-                result_text = _safe_str(result)
-                ctx.span.set_attribute(
-                    semconv.ATTR_TOOL_RESULT_PREVIEW,
-                    result_text[:500],
+                runtime_args, runtime_kwargs = _apply_tool_call_decision_before_call(
+                    ctx,
+                    args,
+                    kwargs,
                 )
-                ctx.span.set_attribute(
-                    semconv.ATTR_TOOL_RESULT_SHA256,
-                    _sha256(result_text),
-                )
+                result = original(self, *runtime_args, **runtime_kwargs)
+                _annotate_tool_direct_result(ctx.span, result)
                 return result
+            except _InjectedReturn as injected:
+                _annotate_tool_direct_result(ctx.span, injected.value)
+                return injected.value
             except Exception as exc:
                 ctx.span.record_exception(exc)
                 ctx.span.set_status(Status(StatusCode.ERROR, str(exc)))
@@ -638,15 +795,201 @@ def _make_tool_run_wrapper(original: Callable[..., Any]) -> Callable[..., Any]:
     return wrapped
 
 
-def _patch_autogen_llm_calls() -> None:
-    """
-    Patch AutoGen LLM calls in two layers.
+class _InjectedReturn(Exception):
+    def __init__(self, value: Any) -> None:
+        super().__init__("injected return")
+        self.value = value
 
-    OpenAIWrapper.create creates the llm_call span. OpenAIClient.create and
-    AzureOpenAIClient.create are patched only to sanitize the final params dict
-    immediately before the OpenAI-compatible HTTP request. The lower-level
-    wrappers do not create spans, so we avoid duplicate LLM spans.
-    """
+
+def _apply_tool_call_decision_before_call(
+    ctx: Any,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    decision = getattr(ctx, "decision", None)
+    copied_kwargs = dict(kwargs)
+
+    if decision is None:
+        return args, copied_kwargs
+
+    if _decision_is_kind(decision, "MUTATE_INPUT"):
+        mutator = getattr(decision, "return_value", None)
+        if callable(mutator):
+            return mutator(args, copied_kwargs)
+        return args, copied_kwargs
+
+    if _decision_is_kind(decision, "RAISE"):
+        raise getattr(decision, "raise_exception", None) or RuntimeError("Injected tool error")
+
+    if _decision_is_kind(decision, "RETURN"):
+        raise _InjectedReturn(getattr(decision, "return_value", None))
+
+    return args, copied_kwargs
+
+
+def _annotate_tool_direct_result(span: Any, result: Any) -> None:
+    result_text = _safe_str(result)
+    span.set_attribute(
+        semconv.ATTR_TOOL_RESULT_PREVIEW,
+        result_text[:500],
+    )
+    span.set_attribute(
+        semconv.ATTR_TOOL_RESULT_SHA256,
+        _sha256(result_text),
+    )
+
+
+def _execute_code_as_tool_operation(
+    *,
+    original: Callable[..., Any],
+    executor: Any,
+    code_blocks: Any,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    code_text: str,
+    executor_kind: str,
+    action_name: str,
+    tool_invocations: list[dict[str, Any]],
+) -> Any:
+    tool_name = _tool_operation_name(
+        executor_kind=executor_kind,
+        action_name=action_name,
+        tool_invocations=tool_invocations,
+    )
+    tool_type = _tool_operation_type(
+        executor_kind=executor_kind,
+        action_name=action_name,
+        tool_invocations=tool_invocations,
+    )
+
+    with default_span_factory.tool_call(
+        tool_name=tool_name,
+        tool_call_id=f"toolcall-{uuid.uuid4().hex[:12]}",
+        tool_type=tool_type,
+        tool_args=code_text,
+        record_args=True,
+    ) as ctx:
+        try:
+            ctx.span.update_name(f"llmmas.tool_call {tool_name}")
+        except Exception:
+            pass
+
+        ctx.span.set_attribute("llmmas.tool.executor_kind", executor_kind)
+        ctx.span.set_attribute("llmmas.tool.executor_class", type(executor).__name__)
+        ctx.span.set_attribute("llmmas.tool.semantic_action", action_name)
+        ctx.span.set_attribute("llmmas.tool.invocation.count", len(tool_invocations))
+        ctx.span.set_attribute(
+            "llmmas.tool.invocation.names",
+            ",".join(sorted({item["tool_name"] for item in tool_invocations})),
+        )
+        ctx.span.set_attribute(
+            "llmmas.tool.invocation.variables",
+            ",".join(sorted({item["variable_name"] for item in tool_invocations})),
+        )
+
+        current_agent = _CURRENT_AGENT_NAME.get()
+        if current_agent is not None:
+            ctx.span.set_attribute("llmmas.agent.id", current_agent)
+
+        if tool_invocations:
+            first = tool_invocations[0]
+            ctx.span.set_attribute("llmmas.tool.variable_name", first.get("variable_name", ""))
+            if first.get("line") is not None:
+                ctx.span.set_attribute("llmmas.tool.source.line", int(first["line"]))
+
+        try:
+            runtime_args, runtime_kwargs = _apply_tool_call_decision_before_call(
+                ctx,
+                args,
+                kwargs,
+            )
+            result = original(executor, code_blocks, *runtime_args, **runtime_kwargs)
+            _annotate_tool_execution_result(ctx.span, result)
+            return result
+        except _InjectedReturn as injected:
+            result = _make_injected_code_result(injected.value)
+            _annotate_tool_execution_result(ctx.span, result)
+            return result
+        except Exception as exc:
+            ctx.span.record_exception(exc)
+            ctx.span.set_status(Status(StatusCode.ERROR, str(exc)))
+            raise
+
+
+def _make_injected_code_result(value: Any, *, exit_code: int = 0) -> Any:
+    output = _safe_str(value)
+
+    try:
+        from autogen.coding.base import CommandLineCodeResult
+
+        return CommandLineCodeResult(exit_code=exit_code, output=output, code_file=None)
+    except Exception:
+        pass
+
+    try:
+        from autogen.coding import CommandLineCodeResult
+
+        return CommandLineCodeResult(exit_code=exit_code, output=output, code_file=None)
+    except Exception:
+        pass
+
+    return SimpleNamespace(exit_code=exit_code, output=output, code_file=None)
+
+
+def _tool_operation_name(
+    *,
+    executor_kind: str,
+    action_name: str,
+    tool_invocations: list[dict[str, Any]],
+) -> str:
+    if tool_invocations:
+        return _short_tool_list([item["tool_name"] for item in tool_invocations])
+    if action_name == "initialize_tool_environment":
+        return "initialize_tool_environment"
+    return action_name or executor_kind
+
+
+def _tool_operation_type(
+    *,
+    executor_kind: str,
+    action_name: str,
+    tool_invocations: list[dict[str, Any]],
+) -> str:
+    if tool_invocations:
+        return "hyperagent_tool"
+    if action_name == "initialize_tool_environment":
+        return "system_setup"
+    if executor_kind == "docker_exec":
+        return "docker_exec"
+    if executor_kind == "jupyter_exec":
+        return "python_exec"
+    return executor_kind
+
+
+def _annotate_tool_execution_result(span: Any, result: Any) -> None:
+    exit_code = getattr(result, "exit_code", None)
+    output = getattr(result, "output", None)
+    code_file = getattr(result, "code_file", None)
+
+    if exit_code is not None:
+        span.set_attribute("llmmas.tool.exit_code", int(exit_code))
+        if int(exit_code) != 0:
+            span.set_status(Status(StatusCode.ERROR, f"exit_code={exit_code}"))
+
+    if output is not None:
+        output_text = _safe_str(output)
+        span.set_attribute(semconv.ATTR_TOOL_RESULT_PREVIEW, output_text[:500])
+        span.set_attribute(semconv.ATTR_TOOL_RESULT_SHA256, _sha256(output_text))
+
+    if code_file is not None:
+        span.set_attribute("llmmas.tool.code_file", _safe_str(code_file))
+
+
+# ---------------------------------------------------------------------------
+# Layer 4: LLM calls
+# ---------------------------------------------------------------------------
+
+def _patch_autogen_llm_calls() -> None:
     traced_targets = [
         ("autogen.oai.client", "OpenAIWrapper", "create"),
     ]
@@ -709,7 +1052,125 @@ def _make_llm_create_wrapper(original: Callable[..., Any]) -> Callable[..., Any]
             },
         ) as ctx:
             try:
+                dec = default_span_factory.current_llm_call_decision()
+
+                if dec is not None:
+                    if _decision_is_kind(dec, "MUTATE_INPUT"):
+                        mutator = getattr(dec, "return_value", None)
+                        if callable(mutator):
+                            try:
+                                sanitized_args, sanitized_kwargs = mutator(
+                                    sanitized_args,
+                                    sanitized_kwargs,
+                                )
+                                mutated_input_text = _infer_llm_input(
+                                    sanitized_args,
+                                    sanitized_kwargs,
+                                )
+                                if mutated_input_text is not None:
+                                    ctx.span.set_attribute(
+                                        "llmmas.llm.input.effective_preview",
+                                        mutated_input_text[:500],
+                                    )
+                                    ctx.span.set_attribute(
+                                        "llmmas.llm.input.effective_sha256",
+                                        _sha256(mutated_input_text),
+                                    )
+                            except Exception as _e:
+                                ctx.span.set_attribute(
+                                    "llmmas.fault.error",
+                                    f"mutator_failed: {_e}",
+                                )
+
+                    elif _decision_is_kind(dec, "RAISE"):
+                        exc = getattr(dec, "raise_exception", None) or RuntimeError(
+                            "Injected LLM error"
+                        )
+                        ctx.span.record_exception(exc)
+                        ctx.span.set_status(Status(StatusCode.ERROR, str(exc)))
+                        raise exc
+
+                    elif _decision_is_kind(dec, "RETURN"):
+                        dec_meta = getattr(dec, "metadata", {}) or {}
+                        replacement_mode = dec_meta.get("replacement_mode", "response_object")
+
+                        if replacement_mode == "content_only":
+                            real_result = original(self, *sanitized_args, **sanitized_kwargs)
+                            injected_content = getattr(dec, "return_value", None)
+                            try:
+                                effective_result = _replace_llm_response_content(
+                                    real_result, injected_content
+                                )
+                                effective_output = _infer_llm_output(effective_result)
+                                ctx.span.set_attribute(
+                                    "llmmas.fault.malformed_response.replacement_mode",
+                                    "content_only",
+                                )
+                                ctx.span.set_attribute(
+                                    "llmmas.fault.malformed_response.strategy",
+                                    dec_meta.get("strategy", "malformed_assistant_content"),
+                                )
+                                ctx.span.set_attribute(
+                                    "llmmas.fault.malformed_response.content_replaced",
+                                    True,
+                                )
+                                if effective_output is not None:
+                                    ctx.span.set_attribute(
+                                        "llmmas.fault.malformed_response.effective_output_sha256",
+                                        _sha256(effective_output),
+                                    )
+                                    ctx.span.set_attribute(
+                                        semconv.ATTR_LLM_OUTPUT_PREVIEW,
+                                        effective_output[:500],
+                                    )
+                                    ctx.span.set_attribute(
+                                        semconv.ATTR_LLM_OUTPUT_SHA256,
+                                        _sha256(effective_output),
+                                    )
+                                return effective_result
+                            except RuntimeError as _replace_err:
+                                ctx.span.set_attribute(
+                                    "llmmas.fault.error",
+                                    f"content_only_replace_failed: {_replace_err}",
+                                )
+                                ctx.span.set_attribute(
+                                    "llmmas.fault.malformed_response.content_replaced",
+                                    False,
+                                )
+                                return real_result
+
+                        # replacement_mode == "response_object": legacy raw-value return
+                        result = getattr(dec, "return_value", None)
+                        output_text = _infer_llm_output(result)
+                        if output_text is not None:
+                            ctx.span.set_attribute(
+                                semconv.ATTR_LLM_OUTPUT_PREVIEW,
+                                output_text[:500],
+                            )
+                            ctx.span.set_attribute(
+                                semconv.ATTR_LLM_OUTPUT_SHA256,
+                                _sha256(output_text),
+                            )
+                        return result
+
                 result = original(self, *sanitized_args, **sanitized_kwargs)
+
+                # F07: post-LLM response substitution. For this fault type the
+                # decision return_value is a response postprocessor, not an
+                # input mutator and not a replacement response object.
+                try:
+                    dec_after = default_span_factory.current_llm_call_decision()
+                    if dec_after is not None and getattr(dec_after, "fault_type", None) == "llm.response_substitute" and callable(getattr(dec_after, "return_value", None)):
+                        before_output = _infer_llm_output(result)
+                        result = dec_after.return_value(result)
+                        after_output = _infer_llm_output(result)
+                        if before_output is not None and after_output is not None and before_output != after_output:
+                            ctx.span.set_attribute("llmmas.llm.output.original_sha256", _sha256(before_output))
+                            ctx.span.set_attribute("llmmas.llm.output.effective_sha256", _sha256(after_output))
+                            ctx.span.set_attribute("llmmas.llm.output.substituted", True)
+                except Exception as _e:
+                    ctx.span.set_attribute("llmmas.fault.error", f"response_postprocessor_failed: {_e}")
+
                 output_text = _infer_llm_output(result)
                 if output_text is not None:
                     ctx.span.set_attribute(semconv.ATTR_LLM_OUTPUT_PREVIEW, output_text[:500])
@@ -726,7 +1187,6 @@ def _make_llm_create_wrapper(original: Callable[..., Any]) -> Callable[..., Any]
 def _make_low_level_client_create_sanitizer_wrapper(
     original: Callable[..., Any],
 ) -> Callable[..., Any]:
-    """Sanitize AutoGen's final OpenAI/AzureOpenAI params dict."""
     @functools.wraps(original)
     def wrapped(self: Any, params: Any, *args: Any, **kwargs: Any) -> Any:
         sanitized_params = _sanitize_openai_payload_object(params)
@@ -739,14 +1199,6 @@ def _sanitize_autogen_openai_create_payload(
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    """
-    Sanitize OpenAI message names before AutoGen sends requests to an
-    OpenAI-compatible endpoint.
-
-    OpenAI-compatible APIs reject names with whitespace or characters such as
-    < | \\ / >. HyperAgent/AutoGen uses names like "Executor Manager", so direct
-    OpenRouter calls fail unless we normalize the API-facing payload.
-    """
     new_args = tuple(_sanitize_openai_payload_object(arg) for arg in args)
     new_kwargs = {key: _sanitize_openai_payload_object(value) for key, value in dict(kwargs).items()}
     return new_args, new_kwargs
@@ -759,7 +1211,6 @@ def _sanitize_openai_payload_object(value: Any) -> Any:
         if "messages" in copied:
             copied["messages"] = _sanitize_messages(copied["messages"])
 
-        # AutoGen may nest prompt/messages under context/config-like dicts.
         for key, item in list(copied.items()):
             if key != "messages" and isinstance(item, (Mapping, list, tuple)):
                 copied[key] = _sanitize_openai_payload_object(item)
@@ -979,122 +1430,9 @@ def _setup_contexts() -> list[Any]:
     ]
 
 
-def _execute_code_as_tool_operation(
-    *,
-    original: Callable[..., Any],
-    executor: Any,
-    code_blocks: Any,
-    args: tuple[Any, ...],
-    kwargs: Mapping[str, Any],
-    code_text: str,
-    executor_kind: str,
-    action_name: str,
-    tool_invocations: list[dict[str, Any]],
-) -> Any:
-    tool_name = _tool_operation_name(
-        executor_kind=executor_kind,
-        action_name=action_name,
-        tool_invocations=tool_invocations,
-    )
-    tool_type = _tool_operation_type(
-        executor_kind=executor_kind,
-        action_name=action_name,
-        tool_invocations=tool_invocations,
-    )
-
-    with default_span_factory.tool_call(
-        tool_name=tool_name,
-        tool_call_id=f"toolcall-{uuid.uuid4().hex[:12]}",
-        tool_type=tool_type,
-        tool_args=code_text,
-        record_args=True,
-    ) as ctx:
-        try:
-            ctx.span.update_name(f"llmmas.tool_call {tool_name}")
-        except Exception:
-            pass
-
-        ctx.span.set_attribute("llmmas.tool.executor_kind", executor_kind)
-        ctx.span.set_attribute("llmmas.tool.executor_class", type(executor).__name__)
-        ctx.span.set_attribute("llmmas.tool.semantic_action", action_name)
-        ctx.span.set_attribute("llmmas.tool.invocation.count", len(tool_invocations))
-        ctx.span.set_attribute(
-            "llmmas.tool.invocation.names",
-            ",".join(sorted({item["tool_name"] for item in tool_invocations})),
-        )
-        ctx.span.set_attribute(
-            "llmmas.tool.invocation.variables",
-            ",".join(sorted({item["variable_name"] for item in tool_invocations})),
-        )
-
-        current_agent = _CURRENT_AGENT_NAME.get()
-        if current_agent is not None:
-            ctx.span.set_attribute("llmmas.agent.id", current_agent)
-
-        if tool_invocations:
-            first = tool_invocations[0]
-            ctx.span.set_attribute("llmmas.tool.variable_name", first.get("variable_name", ""))
-            if first.get("line") is not None:
-                ctx.span.set_attribute("llmmas.tool.source.line", int(first["line"]))
-
-        try:
-            result = original(executor, code_blocks, *args, **kwargs)
-            _annotate_tool_execution_result(ctx.span, result)
-            return result
-        except Exception as exc:
-            ctx.span.record_exception(exc)
-            ctx.span.set_status(Status(StatusCode.ERROR, str(exc)))
-            raise
-
-
-def _tool_operation_name(
-    *,
-    executor_kind: str,
-    action_name: str,
-    tool_invocations: list[dict[str, Any]],
-) -> str:
-    if tool_invocations:
-        return _short_tool_list([item["tool_name"] for item in tool_invocations])
-    if action_name == "initialize_tool_environment":
-        return "initialize_tool_environment"
-    return action_name or executor_kind
-
-
-def _tool_operation_type(
-    *,
-    executor_kind: str,
-    action_name: str,
-    tool_invocations: list[dict[str, Any]],
-) -> str:
-    if tool_invocations:
-        return "hyperagent_tool"
-    if action_name == "initialize_tool_environment":
-        return "system_setup"
-    if executor_kind == "docker_exec":
-        return "docker_exec"
-    if executor_kind == "jupyter_exec":
-        return "python_exec"
-    return executor_kind
-
-
-def _annotate_tool_execution_result(span: Any, result: Any) -> None:
-    exit_code = getattr(result, "exit_code", None)
-    output = getattr(result, "output", None)
-    code_file = getattr(result, "code_file", None)
-
-    if exit_code is not None:
-        span.set_attribute("llmmas.tool.exit_code", int(exit_code))
-        if int(exit_code) != 0:
-            span.set_status(Status(StatusCode.ERROR, f"exit_code={exit_code}"))
-
-    if output is not None:
-        output_text = _safe_str(output)
-        span.set_attribute(semconv.ATTR_TOOL_RESULT_PREVIEW, output_text[:500])
-        span.set_attribute(semconv.ATTR_TOOL_RESULT_SHA256, _sha256(output_text))
-
-    if code_file is not None:
-        span.set_attribute("llmmas.tool.code_file", _safe_str(code_file))
-
+# ---------------------------------------------------------------------------
+# Tool-code parsing helpers
+# ---------------------------------------------------------------------------
 
 def _extract_tool_invocations_from_code(code_text: str) -> list[dict[str, Any]]:
     invocations = []
@@ -1190,7 +1528,7 @@ def _short_tool_list(tool_names: list[str], *, max_items: int = 3) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Generic helpers
+# Generic patch/context helpers
 # ---------------------------------------------------------------------------
 
 def _patch_class_method_once(
@@ -1243,6 +1581,10 @@ def _enter_all(contexts: Iterable[Any]):
 def _null_cm():
     yield
 
+
+# ---------------------------------------------------------------------------
+# Agent/message inference helpers
+# ---------------------------------------------------------------------------
 
 def _make_session_id(hyperagent: Any, query: str) -> str:
     explicit = os.environ.get("HYPERAGENT_OTEL_SESSION_ID")
@@ -1442,6 +1784,10 @@ def _make_message_id(source: Optional[str], target: Optional[str], body: Optiona
     return f"msg-{_sha256(base)[:16]}-{uuid.uuid4().hex[:6]}"
 
 
+# ---------------------------------------------------------------------------
+# Executor / tool helpers
+# ---------------------------------------------------------------------------
+
 def _infer_executor_kind(executor: Any) -> str:
     cls_name = type(executor).__name__.lower()
     if "docker" in cls_name or cls_name == "dclce":
@@ -1493,6 +1839,10 @@ def _tool_args_to_text(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> str:
         parts.append("kwargs=" + _safe_str(dict(kwargs)))
     return "\n".join(parts)
 
+
+# ---------------------------------------------------------------------------
+# LLM helpers
+# ---------------------------------------------------------------------------
 
 def _infer_llm_model(args: tuple[Any, ...], kwargs: Mapping[str, Any], client: Any) -> str:
     direct = _first_nonempty(kwargs.get("model"), kwargs.get("request_model"), kwargs.get("engine"))
@@ -1666,6 +2016,11 @@ def _infer_llm_input(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> Option
             if messages is not None:
                 break
     if messages is None:
+        for item in args:
+            messages = _find_messages_in_object(item)
+            if messages is not None:
+                break
+    if messages is None:
         return None
     return _safe_str(messages)
 
@@ -1700,6 +2055,9 @@ def _infer_llm_output(result: Any) -> Optional[str]:
     if result is None:
         return None
 
+    if isinstance(result, str):
+        return result
+
     if isinstance(result, Mapping):
         try:
             choices = result.get("choices")
@@ -1731,6 +2089,64 @@ def _infer_llm_output(result: Any) -> Optional[str]:
 
     return _safe_str(result)
 
+
+def _replace_llm_response_content(response: Any, new_content: Any) -> Any:
+    """
+    Replace the assistant message content inside a real LLM response object.
+
+    Tries in order:
+      1. Attribute-style object: response.choices[0].message.content = new_content
+      2. Dict-style object: response["choices"][0]["message"]["content"] = new_content
+      3. Mixed (attribute choices, dict message): response.choices[0].message["content"]
+
+    In-place mutation is preferred so AutoGen-specific attributes (e.g.
+    message_retrieval_function) are preserved on the original object.
+
+    Returns the (possibly mutated) response. If all attempts fail, raises
+    RuntimeError so the caller can record a span attribute rather than
+    silently returning a broken value.
+    """
+    content_str = str(new_content) if not isinstance(new_content, str) else new_content
+
+    # --- attempt 1: attr-style choices and message ---
+    try:
+        choices = getattr(response, "choices", None)
+        if choices is not None:
+            first = choices[0]
+            message = getattr(first, "message", None)
+            if message is not None:
+                if hasattr(message, "content"):
+                    message.content = content_str
+                    return response
+                if isinstance(message, dict):
+                    message["content"] = content_str
+                    return response
+    except Exception:
+        pass
+
+    # --- attempt 2: dict-style response ---
+    try:
+        if isinstance(response, dict):
+            choices = response.get("choices")
+            if choices:
+                first = choices[0]
+                message = first.get("message") if isinstance(first, dict) else None
+                if isinstance(message, dict):
+                    message["content"] = content_str
+                    return response
+    except Exception:
+        pass
+
+    raise RuntimeError(
+        "llm.malformed_response (content_only): could not locate "
+        "choices[0].message.content in the LLM response object. "
+        f"Response type: {type(response).__name__}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tiny helpers
+# ---------------------------------------------------------------------------
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()

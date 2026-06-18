@@ -6,11 +6,55 @@ from typing import Any, Optional
 from .types import HookType
 
 
+# ---------------------------------------------------------------------------
+# Occurrence alias helpers
+# ---------------------------------------------------------------------------
+
+_OCCURRENCE_NAMES: dict[str, int] = {"first": 1, "second": 2, "third": 3}
+
+_SEMANTIC_OCCURRENCE_HINT = (
+    "Semantic occurrence strings like 'before_first_editor_file' are not supported. "
+    "Use a positive integer or one of: first, second, third."
+)
+
+
+def _resolve_occurrence(occ: Any) -> int:
+    """Resolve the `occurrence` YAML alias to a 1-based positive integer."""
+    if isinstance(occ, bool):
+        raise ValueError(f"occurrence must be a string or positive integer, got bool {occ!r}")
+    if isinstance(occ, int):
+        if occ < 1:
+            raise ValueError(f"occurrence must be a positive integer, got {occ!r}")
+        return occ
+    if isinstance(occ, str):
+        lowered = occ.strip().lower()
+        if lowered in _OCCURRENCE_NAMES:
+            return _OCCURRENCE_NAMES[lowered]
+        try:
+            val = int(lowered)
+            if val < 1:
+                raise ValueError(f"occurrence must be a positive integer, got {occ!r}")
+            return val
+        except ValueError:
+            pass
+        raise ValueError(
+            f"Unsupported occurrence value {occ!r}. "
+            + _SEMANTIC_OCCURRENCE_HINT
+        )
+    raise ValueError(
+        f"occurrence must be a string or positive integer, got {type(occ).__name__!r}"
+    )
+
+
 @dataclass(frozen=True)
 class FaultSelector:
     """
     Matches where a fault applies. All fields are optional; absent fields are 'don't care'.
     Keys not recognized are stored in `extras`.
+
+    ``match_index`` (alias: ``occurrence``) is a 1-based positive integer.  After all
+    other selector fields match, the engine fires this spec only on the Nth matching
+    opportunity within the current session.  If absent, the spec fires on every match.
     """
     phase_name: Optional[str] = None
     phase_order: Optional[int] = None
@@ -28,6 +72,8 @@ class FaultSelector:
     tool_type: Optional[str] = None
     tool_call_id: Optional[str] = None
 
+    match_index: Optional[int] = None
+
     extras: dict[str, Any] = field(default_factory=dict)
 
     @staticmethod
@@ -37,9 +83,25 @@ class FaultSelector:
             "agent_id", "step_index",
             "source_agent_id", "target_agent_id", "edge_id", "message_id", "channel",
             "tool_name", "tool_type", "tool_call_id",
+            "match_index",
         }
+        # 'occurrence' is a user-facing alias for match_index; resolved here, not stored.
+        alias_keys = {"occurrence"}
         kwargs = {k: d.get(k) for k in known if k in d}
-        extras = {k: v for k, v in d.items() if k not in known}
+        extras = {k: v for k, v in d.items() if k not in known and k not in alias_keys}
+
+        # Validate match_index if provided directly.
+        if "match_index" in kwargs:
+            mi = kwargs["match_index"]
+            if mi is not None and (not isinstance(mi, int) or isinstance(mi, bool) or mi < 1):
+                raise ValueError(
+                    f"selector.match_index must be a positive integer, got {mi!r}"
+                )
+
+        # Resolve occurrence alias; match_index wins if both are present.
+        if "match_index" not in kwargs and "occurrence" in d:
+            kwargs["match_index"] = _resolve_occurrence(d["occurrence"])
+
         return FaultSelector(**kwargs, extras=extras)
 
 

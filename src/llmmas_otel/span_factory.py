@@ -59,6 +59,18 @@ _CURRENT_LLM_CALL_DECISION: ContextVar[Optional[object]] = ContextVar(
     default=None,
 )
 
+# Propagate the executing agent's identity and step index into LLM/tool hook contexts
+# so that selectors like agent_id: "Navigator Interpreter" and step_index: 0 can fire.
+# Set by agent_step(); read by llm_call() and environment_action().
+_CURRENT_AGENT_ID: ContextVar[Optional[str]] = ContextVar(
+    "llmmas_current_agent_id",
+    default=None,
+)
+_CURRENT_STEP_INDEX: ContextVar[Optional[int]] = ContextVar(
+    "llmmas_current_step_index",
+    default=None,
+)
+
 
 @dataclass(frozen=True)
 class A2ASendContext:
@@ -263,15 +275,21 @@ class SpanFactory:
         metadata: Optional[Mapping[str, Any]] = None,
     ) -> Iterator[Span]:
         span_name = f"{semconv.SPAN_AGENT_STEP} {agent_id}"
-        with self._tracer.start_as_current_span(span_name) as span:
-            span.set_attribute(semconv.ATTR_AGENT_ID, agent_id)
-            span.set_attribute(semconv.ATTR_STEP_INDEX, step_index)
-            _set_attr(span, semconv.ATTR_AGENT_ROLE, agent_role)
-            _set_attr(span, semconv.ATTR_AGENT_IMPL, agent_impl)
-            _set_attr(span, semconv.ATTR_PARENT_AGENT_ID, parent_agent_id)
-            _set_attr(span, semconv.ATTR_STEP_KIND, step_kind)
-            _set_metadata(span, metadata, "llmmas.agent.meta")
-            yield span
+        tok_agent = _CURRENT_AGENT_ID.set(agent_id)
+        tok_step = _CURRENT_STEP_INDEX.set(step_index)
+        try:
+            with self._tracer.start_as_current_span(span_name) as span:
+                span.set_attribute(semconv.ATTR_AGENT_ID, agent_id)
+                span.set_attribute(semconv.ATTR_STEP_INDEX, step_index)
+                _set_attr(span, semconv.ATTR_AGENT_ROLE, agent_role)
+                _set_attr(span, semconv.ATTR_AGENT_IMPL, agent_impl)
+                _set_attr(span, semconv.ATTR_PARENT_AGENT_ID, parent_agent_id)
+                _set_attr(span, semconv.ATTR_STEP_KIND, step_kind)
+                _set_metadata(span, metadata, "llmmas.agent.meta")
+                yield span
+        finally:
+            _CURRENT_AGENT_ID.reset(tok_agent)
+            _CURRENT_STEP_INDEX.reset(tok_step)
 
     @contextmanager
     def delegation(
@@ -350,6 +368,7 @@ class SpanFactory:
                 message_id=message_id,
                 channel=channel,
                 agent_id=source_agent_id,
+                step_index=_CURRENT_STEP_INDEX.get(),
             )
             decision = get_engine().decide(ctx, payload=message_body)
 
@@ -487,6 +506,7 @@ class SpanFactory:
                 message_id=message_id,
                 channel=channel,
                 agent_id=target_agent_id,
+                step_index=_CURRENT_STEP_INDEX.get(),
             )
             decision = get_engine().decide(ctx, payload=message_body)
 
@@ -604,6 +624,9 @@ class SpanFactory:
             is_enabled = lambda: False
             DecisionKind = None
 
+        effective_agent_id_env = _CURRENT_AGENT_ID.get()
+        effective_step_index_env = _CURRENT_STEP_INDEX.get()
+
         if is_enabled() and HookContext is not None:
             ctx = HookContext(
                 hook_type=HookType.TOOL_CALL,
@@ -613,6 +636,8 @@ class SpanFactory:
                 tool_name=name,
                 tool_type=tool_type or kind,
                 tool_call_id=aid,
+                agent_id=effective_agent_id_env,
+                step_index=effective_step_index_env,
             )
             decision = get_engine().decide(ctx, payload=input_text)
 
@@ -626,6 +651,8 @@ class SpanFactory:
                 span.set_attribute(semconv.ATTR_ENV_ACTION_ID, aid)
                 span.set_attribute(semconv.ATTR_ENV_ACTION_KIND, kind)
                 span.set_attribute(semconv.ATTR_ENV_ACTION_NAME, name)
+                _set_attr(span, semconv.ATTR_AGENT_ID, effective_agent_id_env)
+                _set_attr(span, semconv.ATTR_STEP_INDEX, effective_step_index_env)
                 if changed_files:
                     span.set_attribute(semconv.ATTR_ENV_ACTION_CHANGED_FILES, changed_files)
                 _set_metadata(span, metadata, "llmmas.env_action.meta")
@@ -752,13 +779,17 @@ class SpanFactory:
             is_enabled = lambda: False
             DecisionKind = None
 
+        effective_agent_id = agent_id or _CURRENT_AGENT_ID.get()
+        effective_step_index = _CURRENT_STEP_INDEX.get()
+
         if is_enabled() and HookContext is not None:
             ctx = HookContext(
                 hook_type=HookType.LLM_CALL,
                 session_id=session_id,
                 phase_name=seg.get("name"),
                 phase_order=seg.get("order"),
-                agent_id=agent_id,
+                agent_id=effective_agent_id,
+                step_index=effective_step_index,
                 tool_name=None,
                 extras={
                     "provider": provider_name,
@@ -781,7 +812,8 @@ class SpanFactory:
                 span.set_attribute(semconv.ATTR_GEN_AI_PROVIDER_NAME, provider_name)
                 span.set_attribute(semconv.ATTR_GEN_AI_REQUEST_MODEL, model)
                 span.set_attribute(semconv.ATTR_GEN_AI_REQUEST_ID, rid)
-                _set_attr(span, semconv.ATTR_AGENT_ID, agent_id)
+                _set_attr(span, semconv.ATTR_AGENT_ID, effective_agent_id)
+                _set_attr(span, semconv.ATTR_STEP_INDEX, effective_step_index)
                 _set_metadata(span, metadata, "llmmas.llm.meta")
 
                 _annotate_fault_on_span(span, decision)
