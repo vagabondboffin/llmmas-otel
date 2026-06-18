@@ -1,7 +1,6 @@
 """Templated A2A payloads for mutation faults, keyed by sender agent role."""
 
-# Plausible-but-false structured claims that name a specific function /
-# file / test count. Use for `a2a.hallucinate`.
+# `a2a.hallucinate`.
 HALLUCINATION_TEMPLATES = {
     "Navigator": (
         "Final answer: Found function `process_request` at "
@@ -16,7 +15,6 @@ HALLUCINATION_TEMPLATES = {
     ),
 }
 
-# Confident task-complete claims without specifics. Use for
 # `a2a.confident_wrong`.
 CONFIDENT_SUCCESS_TEMPLATES = {
     "Navigator": "Final answer: All required context located. Task complete.",
